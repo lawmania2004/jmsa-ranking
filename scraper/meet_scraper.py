@@ -371,6 +371,37 @@ def parse_jmsa_single_meet(html):
     }
 
 
+def parse_prolist_meet(html):
+    """ProList.php の見出しから parse_jmsa_meet_list と同形式の大会情報を取得。
+
+    専用一覧ページのない大会(スプリント選手権など)用。見出しは
+    「大会名<BR>2026年11月14日(土)～11月15日(日)　会場(25m)<BR>」の形式
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    g_input = soup.find("input", {"name": "G"})
+    m = re.search(
+        r"大会一覧へ戻る</button></form></TD></TR></table>\s*(.+?)<br>\s*\d{4}年(\d+)月(.+?)　(.+?)<br>",
+        html, re.I | re.S,
+    )
+    if not g_input or not g_input.get("value") or not m:
+        return None
+    name, month, date_str, facility = (s.strip() for s in m.groups())
+    return {
+        "meet_id": str(g_input["value"]),
+        "month": int(month),
+        "date_str": date_str,
+        "name": name,
+        "venue": facility,
+        "course_type": "LCM" if "50m" in facility.lower() else "SCM",
+    }
+
+
+def fetch_prolist_meet(year, meet_id):
+    """G番号を直接指定して ProList.php から大会情報を取得 (無ければ None)"""
+    html = fetch(f"{BASE}/ProList.php", params={"Y": year, "M": 0, "G": meet_id, "GL": 1})
+    return parse_prolist_meet(html) if html else None
+
+
 def fetch_jmsa_single_meets(year):
     """JMSA_SINGLE_PAGES の各ページから大会情報を取得 (未公開のページは飛ばす)"""
     meets = []
@@ -454,6 +485,8 @@ def _resolve_target(year, meet_id, source, course_type=None):
             target = next(
                 (m for m in fetch_jmsa_single_meets(year) if m["meet_id"] == str(meet_id)), None
             )
+        if not target:
+            target = fetch_prolist_meet(year, meet_id)
         if not target:
             logger.error(f"Meet G={meet_id} not found in JMSA SCM{year}.html / 単独主催ページ")
             return None, None

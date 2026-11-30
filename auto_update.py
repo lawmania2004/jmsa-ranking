@@ -3,7 +3,8 @@
 
 処理内容 (LLM・Claudeトークンは一切使わない純Pythonスクリプト):
 1. 主催大会一覧 (JMSA/SCM{year}.html) と単独主催ページ (JMSA/JM{year}.html,
-   LD{year}.html) から開催済み・未登録の大会を検出してスクレイピング・登録
+   LD{year}.html)、公認大会一覧のG番号の隙間 (スプリント選手権など) から
+   開催済み・未登録の大会を検出してスクレイピング・登録
 2. 公認大会一覧 (Masters/mi{year}.php) も同様に処理
 3. JMSA公式スケジュール (masters-swim.or.jp/schedule10.php) と突き合わせて、
    tdsystemに結果がない公認大会(PDF配布など)を「手動確認が必要」として検出
@@ -52,7 +53,7 @@ def jmsa_date_iso(year, meet):
 
 
 def find_new_meets(year, today_iso):
-    """両一覧ページから開催済み・未登録の大会を検出"""
+    """各一覧ページとG番号の隙間スキャンから開催済み・未登録の大会を検出"""
     from meet_scraper import (
         fetch, parse_jmsa_meet_list, fetch_jmsa_single_meets, parse_meet_list, parse_meet_date, BASE,
     )
@@ -66,10 +67,12 @@ def find_new_meets(year, today_iso):
     conn.close()
 
     new_meets = []  # (source, meet_id, name, date_iso)
+    listed_ids = set()  # 一覧ページで把握済みのG番号 (隙間スキャンの対象外)
 
     html = fetch(f"{BASE}/JMSA/SCM{year}.html")
     if html:
         for m in parse_jmsa_meet_list(html):
+            listed_ids.add(int(m["meet_id"]))
             date_iso = jmsa_date_iso(year, m)
             if date_iso <= today_iso and (m["name"], date_iso, m["course_type"]) not in known:
                 new_meets.append(("主催", int(m["meet_id"]), m["name"], date_iso))
@@ -78,22 +81,73 @@ def find_new_meets(year, today_iso):
 
     # ジャパンマスターズ・長距離大会は SCM{year}.html に載らない単独ページ
     for m in fetch_jmsa_single_meets(year):
+        listed_ids.add(int(m["meet_id"]))
         date_iso = jmsa_date_iso(year, m)
         if date_iso <= today_iso and (m["name"], date_iso, m["course_type"]) not in known:
             new_meets.append(("主催", int(m["meet_id"]), m["name"], date_iso))
 
     html = fetch(f"{BASE}/Masters/mi{year}.php")
+    kounin_ids = set()
     if html:
         for m in parse_meet_list(html):
             if not m.get("meet_id"):
                 continue
+            kounin_ids.add(int(m["meet_id"]))
             date_iso = parse_meet_date(year, m["date_str"])
             if date_iso <= today_iso and (m["name"], date_iso, m["course_type"]) not in known:
                 new_meets.append(("公認", int(m["meet_id"]), m["name"], date_iso))
     else:
         logger.error("公認大会一覧の取得に失敗")
 
+    for m in scan_jmsa_meets_by_id(year, kounin_ids, listed_ids):
+        date_iso = jmsa_date_iso(year, m)
+        if date_iso <= today_iso and (m["name"], date_iso, m["course_type"]) not in known:
+            new_meets.append(("主催", int(m["meet_id"]), m["name"], date_iso))
+
     return new_meets
+
+
+# 一覧ページに載らない主催大会(スプリント選手権など)を見つけるためのタイトル条件。
+# 短水路大会の各会場は SCM{year}.html で取得するので除外 (中止会場が一覧にないため名前でも弾く)
+JMSA_TITLE_RE = re.compile(r"ジャパンマスターズ|日本マスターズ水泳")
+JMSA_TITLE_EXCLUDE_RE = re.compile(r"短水路大会")
+
+
+def scan_jmsa_meets_by_id(year, kounin_ids, listed_ids):
+    """公認大会一覧のG番号の隙間をProList.phpで1件ずつ確認し、主催大会を探す。
+
+    tdsystemのG番号は年内の全大会(公認・主催・一般大会)で連番のため、隙間に主催大会がある。
+    主催大会でないと確認済みの番号は logs/scanned_meet_ids.json に記録して次回以降飛ばす。
+    """
+    import json
+    from meet_scraper import fetch_prolist_meet
+
+    if not kounin_ids:
+        return []
+    cache_path = os.path.join(LOG_DIR, "scanned_meet_ids.json")
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    skip = set(cache.get(str(year), []))
+
+    found = []
+    for gid in range(min(kounin_ids), max(kounin_ids) + 1):
+        if gid in kounin_ids or gid in listed_ids or gid in skip:
+            continue
+        meet = fetch_prolist_meet(year, gid)
+        if meet is None:
+            continue  # 未公開・取得失敗は次回また確認する
+        if JMSA_TITLE_RE.search(meet["name"]) and not JMSA_TITLE_EXCLUDE_RE.search(meet["name"]):
+            found.append(meet)
+        else:
+            skip.add(gid)
+
+    cache[str(year)] = sorted(skip)
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(cache, f)
+    return found
 
 
 def check_official_schedule(year, today_iso):
@@ -153,7 +207,22 @@ def check_official_schedule(year, today_iso):
     # 貪欲マッチング: 各スケジュール大会に日付範囲+コースが合うDB大会を1つずつ割り当てる
     claimed = set()
     unmatched = []
+    import unicodedata
+
+    def norm(s):
+        return re.sub(r"\s", "", unicodedata.normalize("NFKC", s))
+
     for sm in meets:
+        # 同日開催の「第1回/第2回」がtdsystemで1大会にまとまっている場合など、
+        # DB大会名を含むタイトルは割当済みでも一致とみなす
+        named = [
+            dbm["id"] for dbm in db_meets
+            if dbm["course_type"] == sm["course"] and sm["start"] <= dbm["date"] <= sm["end"]
+            and norm(dbm["name"]) in norm(sm["title"])
+        ]
+        if named:
+            claimed.update(named)
+            continue
         hit = None
         for dbm in db_meets:
             if dbm["id"] in claimed:
